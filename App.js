@@ -12,12 +12,56 @@ import {
   KeyboardAvoidingView,
   Platform,
   ScrollView,
+  Modal,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { StatusBar as ExpoStatusBar } from 'expo-status-bar';
 import DateTimePicker from '@react-native-community/datetimepicker';
 
 const STORAGE_KEY = '@student_tasks';
+
+const parseLocalDate = (dateStr) => {
+  if (!dateStr || typeof dateStr !== 'string') return null;
+  const parts = dateStr.split('-').map(Number);
+  if (parts.length !== 3) return null;
+  const [year, month, day] = parts;
+  if (!year || !month || !day || month < 1 || month > 12 || day < 1 || day > 31) {
+    return null;
+  }
+  const parsed = new Date(year, month - 1, day);
+  if (
+    parsed.getFullYear() !== year ||
+    parsed.getMonth() !== month - 1 ||
+    parsed.getDate() !== day
+  ) {
+    return null;
+  }
+  parsed.setHours(0, 0, 0, 0);
+  return parsed;
+};
+
+const formatDate = (date) => {
+  if (!date) return '';
+  const d = date instanceof Date ? date : new Date(date);
+  if (Number.isNaN(d.getTime())) return '';
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+};
+
+const formatCreatedAt = (isoStr) => {
+  if (!isoStr) return 'Не указано';
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return 'Не указано';
+  return d.toLocaleString('ru-RU', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+};
 
 export default function App() {
   const [tasks, setTasks] = useState([]);
@@ -28,6 +72,7 @@ export default function App() {
   const [filter, setFilter] = useState('all');
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
+  const [selectedTaskId, setSelectedTaskId] = useState(null);
 
   useEffect(() => {
     loadTasks();
@@ -40,9 +85,15 @@ export default function App() {
   const loadTasks = async () => {
     try {
       const json = await AsyncStorage.getItem(STORAGE_KEY);
-      if (json) setTasks(JSON.parse(json));
+      if (json) {
+        const parsed = JSON.parse(json);
+        if (Array.isArray(parsed)) {
+          setTasks(parsed);
+        }
+      }
     } catch (e) {
       console.error(e);
+      setError('Не удалось загрузить сохранённые задачи');
     }
   };
 
@@ -51,34 +102,46 @@ export default function App() {
       await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(newTasks));
     } catch (e) {
       console.error(e);
+      setError('Не удалось сохранить задачи локально');
     }
-  };
-
-  const formatDate = (date) => {
-    if (!date) return '';
-    const d = new Date(date);
-    const year = d.getFullYear();
-    const month = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    return `${year}-${month}-${day}`;
   };
 
   const addTask = () => {
     setError('');
     setSuccess('');
+
     if (!title.trim()) {
       setError('Пожалуйста, укажите название задачи');
       return;
     }
+
+    let formattedDueDate = null;
+    if (dueDate) {
+      const checkedDate = dueDate instanceof Date ? new Date(dueDate.getTime()) : new Date(dueDate);
+      if (Number.isNaN(checkedDate.getTime())) {
+        setError('Указана некорректная дата выполнения');
+        return;
+      }
+      checkedDate.setHours(0, 0, 0, 0);
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+      if (checkedDate < today) {
+        setError('Срок выполнения не может быть раньше сегодняшнего дня');
+        return;
+      }
+      formattedDueDate = formatDate(checkedDate);
+    }
+
     const newTask = {
-      id: Date.now().toString(),
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       title: title.trim(),
       subject: subject.trim() || 'Без предмета',
-      dueDate: dueDate ? formatDate(dueDate) : null,
+      dueDate: formattedDueDate,
       done: false,
       created: new Date().toISOString(),
     };
-    setTasks([newTask, ...tasks]);
+
+    setTasks((prev) => [newTask, ...prev]);
     setTitle('');
     setSubject('');
     setDueDate(null);
@@ -89,53 +152,81 @@ export default function App() {
   };
 
   const toggleTask = (id) => {
-    setTasks(tasks.map(t => t.id === id ? { ...t, done: !t.done } : t));
+    setTasks((prev) =>
+      prev.map((t) => (t.id === id ? { ...t, done: !t.done } : t))
+    );
   };
 
   const deleteTask = (id) => {
-    setTasks(tasks.filter(t => t.id !== id));
+    setTasks((prev) => prev.filter((t) => t.id !== id));
+    if (selectedTaskId === id) {
+      setSelectedTaskId(null);
+    }
   };
 
   const isNext7Days = (due) => {
-    if (!due) return false;
-    const dueDate = new Date(due);
+    const targetDate = parseLocalDate(due);
+    if (!targetDate) return false;
+
     const today = new Date();
     today.setHours(0, 0, 0, 0);
+
     const weekLater = new Date(today);
     weekLater.setDate(weekLater.getDate() + 7);
-    return dueDate >= today && dueDate <= weekLater;
+    weekLater.setHours(23, 59, 59, 999);
+
+    return targetDate >= today && targetDate <= weekLater;
   };
 
-  const filteredTasks = tasks.filter(t => {
+  const filteredTasks = tasks.filter((t) => {
     if (filter === 'active') return !t.done;
     if (filter === 'done') return t.done;
     if (filter === 'next7') return isNext7Days(t.dueDate);
     return true;
   });
 
+  const selectedTask = tasks.find((t) => t.id === selectedTaskId) || null;
+
   const onDateChange = (event, selectedDate) => {
     setShowDatePicker(false);
     if (event.type === 'set' && selectedDate) {
+      setError('');
       setDueDate(selectedDate);
     }
   };
 
   const renderItem = ({ item }) => (
-    <View style={[styles.task, item.done && styles.taskDone]}>
+    <TouchableOpacity
+      activeOpacity={0.85}
+      onPress={() => setSelectedTaskId(item.id)}
+      style={[styles.task, item.done && styles.taskDone]}
+    >
       <View style={[styles.taskDot, item.done && styles.taskDotDone]} />
       <View style={{ flex: 1 }}>
-        <Text style={[styles.taskTitle, item.done && styles.doneText]}>{item.title}</Text>
+        <Text style={[styles.taskTitle, item.done && styles.doneText]}>
+          {item.title}
+        </Text>
         <Text style={styles.taskMeta}>
-          {item.subject}{item.dueDate ? `  ·  ${item.dueDate}` : ''}
+          {item.subject}
+          {item.dueDate ? `  ·  ${item.dueDate}` : '  ·  Без срока'}
+          {`  ·  ${item.done ? 'Выполнена' : 'Не выполнена'}`}
         </Text>
       </View>
-      <TouchableOpacity onPress={() => toggleTask(item.id)} style={styles.actionBtn}>
+      <TouchableOpacity
+        onPress={() => toggleTask(item.id)}
+        style={styles.actionBtn}
+        accessibilityLabel="Переключить статус задачи"
+      >
         <Text style={styles.actionText}>{item.done ? '✓' : '○'}</Text>
       </TouchableOpacity>
-      <TouchableOpacity onPress={() => deleteTask(item.id)} style={styles.actionBtn}>
+      <TouchableOpacity
+        onPress={() => deleteTask(item.id)}
+        style={styles.actionBtn}
+        accessibilityLabel="Удалить задачу"
+      >
         <Text style={[styles.actionText, { color: '#f87171' }]}>✕</Text>
       </TouchableOpacity>
-    </View>
+    </TouchableOpacity>
   );
 
   return (
@@ -164,7 +255,10 @@ export default function App() {
                   placeholder="Название задачи *"
                   placeholderTextColor="#6b7280"
                   value={title}
-                  onChangeText={setTitle}
+                  onChangeText={(text) => {
+                    setTitle(text);
+                    if (error) setError('');
+                  }}
                   keyboardAppearance="dark"
                 />
                 <TextInput
@@ -179,11 +273,25 @@ export default function App() {
                   style={[styles.dateButton, dueDate && styles.dateButtonSelected]}
                   onPress={() => setShowDatePicker(true)}
                 >
-                  <Text style={[styles.dateButtonText, dueDate && styles.dateButtonTextSelected]}>
+                  <Text
+                    style={[
+                      styles.dateButtonText,
+                      dueDate && styles.dateButtonTextSelected,
+                    ]}
+                  >
                     {dueDate ? formatDate(dueDate) : 'Выбрать дату'}
                   </Text>
                   <Text style={styles.dateIcon}>📅</Text>
                 </TouchableOpacity>
+
+                {dueDate && (
+                  <TouchableOpacity
+                    onPress={() => setDueDate(null)}
+                    style={styles.clearDateBtn}
+                  >
+                    <Text style={styles.clearDateText}>Сбросить дату</Text>
+                  </TouchableOpacity>
+                )}
 
                 {showDatePicker && (
                   <DateTimePicker
@@ -211,13 +319,18 @@ export default function App() {
                   { key: 'active', label: 'Активные' },
                   { key: 'done', label: 'Готово' },
                   { key: 'next7', label: '7 дней' },
-                ].map(f => (
+                ].map((f) => (
                   <TouchableOpacity
                     key={f.key}
                     style={[styles.filterBtn, filter === f.key && styles.filterActive]}
                     onPress={() => setFilter(f.key)}
                   >
-                    <Text style={[styles.filterText, filter === f.key && styles.filterTextActive]}>
+                    <Text
+                      style={[
+                        styles.filterText,
+                        filter === f.key && styles.filterTextActive,
+                      ]}
+                    >
                       {f.label}
                     </Text>
                   </TouchableOpacity>
@@ -228,12 +341,16 @@ export default function App() {
                 <View style={styles.emptyContainer}>
                   <Text style={styles.emptyIcon}>📋</Text>
                   <Text style={styles.empty}>Список задач пуст</Text>
-                  <Text style={styles.emptySub}>Добавьте первую задачу выше</Text>
+                  <Text style={styles.emptySub}>
+                    {filter === 'all'
+                      ? 'Добавьте первую задачу выше'
+                      : 'По выбранному фильтру задач пока нет'}
+                  </Text>
                 </View>
               ) : (
                 <FlatList
                   data={filteredTasks}
-                  keyExtractor={item => item.id}
+                  keyExtractor={(item) => item.id}
                   renderItem={renderItem}
                   contentContainerStyle={styles.list}
                   scrollEnabled={false}
@@ -244,6 +361,70 @@ export default function App() {
           </View>
         </TouchableWithoutFeedback>
       </KeyboardAvoidingView>
+
+      <Modal
+        visible={Boolean(selectedTask)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setSelectedTaskId(null)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalCard}>
+            <Text style={styles.modalTitle}>Подробности задачи</Text>
+            {selectedTask && (
+              <>
+                <Text style={styles.detailLabel}>Название</Text>
+                <Text style={styles.detailValue}>{selectedTask.title}</Text>
+
+                <Text style={styles.detailLabel}>Предмет</Text>
+                <Text style={styles.detailValue}>{selectedTask.subject}</Text>
+
+                <Text style={styles.detailLabel}>Срок выполнения</Text>
+                <Text style={styles.detailValue}>
+                  {selectedTask.dueDate || 'Не задан'}
+                </Text>
+
+                <Text style={styles.detailLabel}>Статус</Text>
+                <Text style={styles.detailValue}>
+                  {selectedTask.done ? 'Выполнена' : 'Не выполнена'}
+                </Text>
+
+                <Text style={styles.detailLabel}>Создана</Text>
+                <Text style={styles.detailValue}>
+                  {formatCreatedAt(selectedTask.created)}
+                </Text>
+
+                <View style={styles.modalActions}>
+                  <TouchableOpacity
+                    style={styles.modalPrimaryBtn}
+                    onPress={() => toggleTask(selectedTask.id)}
+                  >
+                    <Text style={styles.modalBtnText}>
+                      {selectedTask.done
+                        ? 'Отметить как не выполненную'
+                        : 'Отметить выполненной'}
+                    </Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={styles.modalDeleteBtn}
+                    onPress={() => deleteTask(selectedTask.id)}
+                  >
+                    <Text style={styles.modalBtnText}>Удалить задачу</Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={styles.modalCloseBtn}
+                    onPress={() => setSelectedTaskId(null)}
+                  >
+                    <Text style={styles.modalCloseText}>Закрыть</Text>
+                  </TouchableOpacity>
+                </View>
+              </>
+            )}
+          </View>
+        </View>
+      </Modal>
     </SafeAreaView>
   );
 }
@@ -294,7 +475,7 @@ const styles = StyleSheet.create({
     backgroundColor: '#111111',
     padding: 15,
     borderRadius: 14,
-    marginBottom: 12,
+    marginBottom: 8,
     borderWidth: 1,
     borderColor: '#2a2a2a',
     flexDirection: 'row',
@@ -315,6 +496,15 @@ const styles = StyleSheet.create({
   },
   dateIcon: {
     fontSize: 18,
+  },
+  clearDateBtn: {
+    alignSelf: 'flex-end',
+    marginBottom: 8,
+    paddingVertical: 2,
+  },
+  clearDateText: {
+    color: '#a78bfa',
+    fontSize: 13,
   },
   addBtn: {
     backgroundColor: '#7c3aed',
@@ -434,5 +624,66 @@ const styles = StyleSheet.create({
     fontSize: 14,
     marginTop: 6,
     textAlign: 'center',
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0, 0, 0, 0.75)',
+    justifyContent: 'center',
+    padding: 20,
+  },
+  modalCard: {
+    backgroundColor: '#1a1a1a',
+    borderRadius: 20,
+    padding: 20,
+    borderWidth: 1,
+    borderColor: '#2a2a2a',
+  },
+  modalTitle: {
+    fontSize: 20,
+    fontWeight: '700',
+    color: '#ffffff',
+    marginBottom: 14,
+  },
+  detailLabel: {
+    fontSize: 12,
+    color: '#9ca3af',
+    marginTop: 8,
+  },
+  detailValue: {
+    fontSize: 15,
+    color: '#ffffff',
+    marginTop: 2,
+  },
+  modalActions: {
+    marginTop: 18,
+    gap: 10,
+  },
+  modalPrimaryBtn: {
+    backgroundColor: '#7c3aed',
+    padding: 13,
+    borderRadius: 12,
+    alignItems: 'center',
+  },
+  modalDeleteBtn: {
+    backgroundColor: '#991b1b',
+    padding: 13,
+    borderRadius: 12,
+    alignItems: 'center',
+  },
+  modalCloseBtn: {
+    backgroundColor: '#2a2a2a',
+    padding: 13,
+    borderRadius: 12,
+    alignItems: 'center',
+  },
+  modalBtnText: {
+    color: '#ffffff',
+    fontWeight: '600',
+    fontSize: 14,
+  },
+  modalCloseText: {
+    color: '#d1d5db',
+    fontWeight: '500',
+    fontSize: 14,
   },
 });
